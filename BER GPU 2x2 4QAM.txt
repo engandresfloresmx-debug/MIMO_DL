@@ -1,0 +1,276 @@
+# ///////////////////////////////////////////////////////////////////////
+# Versión VECTORIZADA basada en Rohili_MIMO_2x2_4QAM.ipynb
+# 1. El detector ML se ejecuta en GPU (CUDA) usando PyTorch.
+# 2. Se carga y evalúa un modelo DL preentrenado (8 neuronas ocultas).
+# 3. La simulación (n_iter) se vectoriza para eliminar el bucle de Python
+#    y lograr alta velocidad en la GPU.
+# ///////////////////////////////////////////////////////////////////////
+
+import numpy as np
+import matplotlib.pyplot as plt
+from itertools import product
+import math
+import torch
+import torch.nn as nn
+import time
+
+print(f"PyTorch version: {torch.__version__}")
+
+# -------------------
+# Device Selection
+# -------------------
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
+if device == 'cuda':
+    print(f"Using device: {device} ({torch.cuda.get_device_name(0)})")
+else:
+    print(f"Using device: {device} (GPU not available or not detected by PyTorch)")
+
+# -------------------
+# Helper Functions
+# -------------------
+def qam_symbol_generator(M):
+    ''' Generates QAM constellation symbols (centered). Returns NumPy array. '''
+    N = np.log2(M)
+    if N != np.round(N):
+        raise ValueError("M must be 2^n for n=0,1,2...")
+    m = np.arange(M)
+    c = np.sqrt(M)
+    b = -2*(np.array(m)%c) + c-1
+    a = 2*np.floor(np.array(m) / c ) - c+1
+    s = (a+1j*b)
+    return s
+
+def H_channel_torch_batch(n_batch, Nr, Nt, device):
+    ''' Generates a batch of H channel matrices on device. '''
+    H_real = torch.randn(n_batch, Nr, Nt, device=device)
+    H_imag = torch.randn(n_batch, Nr, Nt, device=device)
+    H = torch.sqrt(torch.tensor(0.5, device=device)) * (H_real + 1j * H_imag).to(torch.complex64)
+    return H # Shape: (n_batch, Nr, Nt)
+
+def awgn_noise_torch_batch(n_batch, No, Nr, device):
+    ''' Generates a batch of AWGN noise vectors on device. '''
+    n_real = torch.randn(n_batch, Nr, 1, device=device)
+    n_imag = torch.randn(n_batch, Nr, 1, device=device)
+    n = torch.sqrt(torch.tensor(No/2.0, device=device)) * (n_real + 1j * n_imag).to(torch.complex64)
+    return n # Shape: (n_batch, Nr, 1)
+
+def biterr_calculation(mod_idx, demod_idx, bit_width):
+    ''' Calculates bit errors between two indices (NumPy based). '''
+    mod_bits_str = np.binary_repr(mod_idx, width=bit_width)
+    demod_bits_str = np.binary_repr(demod_idx, width=bit_width)
+    bit_err = sum(1 for a, b in zip(mod_bits_str, demod_bits_str) if a != b)
+    return bit_err
+
+# -------------------
+# DL Model Definition (8 hidden neurons)
+# -------------------
+class DNN_detector(nn.Module):
+    def __init__(self, n_symbols, N_input_features):
+        super(DNN_detector, self).__init__()
+        self.n_symbols = n_symbols
+        # Input features: 2 * Nr (real/imag parts after ZF)
+        self.layer1 = nn.Linear(in_features=N_input_features, out_features=8) # MODIFIED: 8 hidden neurons
+        self.layer2 = nn.Linear(in_features=8, out_features=n_symbols)
+
+    def forward(self, x):
+        x = self.layer1(x)
+        x = self.layer2(x)
+        return x
+
+# -------------------
+# Simulation Parameters
+# -------------------
+Nt = 2
+Nr = 2
+M = 4
+bpsym = int(np.log2(M))
+total_bits_per_transmission = int(np.log2(M**Nt)) # 4 bits
+idx_transmitido = 5 # Transmitted symbol index (0-based) from Rohili's notebook
+n_symbols_total = M**Nt # 16
+
+# --- Aumentamos n_iter ya que la vectorización lo permite ---
+n_iter = int(1e6) # 1 Millón de iteraciones
+print(f"Running simulation for {n_iter} iterations per SNR point.")
+
+
+SNR_dB = np.arange(start=0, stop=24, step=2) # 0 to 22 dB
+SNR_l = 10**(SNR_dB/10) # <-- Esto es un array de NumPy
+No = 1 # Noise spectral density (from original notebook)
+
+# -------------------
+# Symbol Setup (Convert to PyTorch Tensors on GPU)
+# -------------------
+y_np = np.array(qam_symbol_generator(M))
+FN = 1/np.sqrt((2/3)*(M-1))
+y_np = FN*y_np
+suma = np.sum(np.abs(y_np))
+pot = suma/M
+y_np = y_np/pot # Final normalized symbols
+
+y = torch.tensor(y_np, dtype=torch.complex64).to(device)
+
+# Generate all possible Tx combinations (C) on GPU
+C_tuples = list(product(y.cpu().numpy(), repeat=Nt))
+C_np = np.array(C_tuples) * (1/np.sqrt(2))
+C = torch.tensor(C_np, dtype=torch.complex64).to(device) # Shape: (16, 2)
+# Reshape C for batched ML calculation -> (1, 16, Nt, 1)
+C_reshaped_batch = C.view(1, n_symbols_total, Nt, 1)
+
+# Fixed transmitted symbol x on GPU
+x = C[idx_transmitido, :].clone() # Shape: (2,)
+# Reshape x for batched calculation -> (1, Nt, 1)
+x_col_batch = x.view(1, Nt, 1)
+
+# -------------------
+# Load Pre-trained DL Model
+# -------------------
+# Input features for DL model is 2 * Nr = 4
+detector_DNN_loaded = DNN_detector(n_symbols=n_symbols_total, N_input_features=2*Nr)
+
+# !!! AJUSTA ESTA RUTA A TU MODELO GUARDADO (el de 8 neuronas) !!!
+MODEL_SAVE_PATH = "/content/drive/MyDrive/PCyTI/Tesis/detector_DNN_state_dict_2x2_4QAM.pth" 
+# MODEL_SAVE_PATH = "detector_DNN_state_dict_2x2_4QAM_8N.pth" # Si está local
+
+run_dl_detector = False
+try:
+    detector_DNN_loaded.load_state_dict(torch.load(MODEL_SAVE_PATH, map_location=device))
+    detector_DNN_loaded.to(device)
+    detector_DNN_loaded.eval()
+    print(f"PyTorch DL model loaded successfully from {MODEL_SAVE_PATH} to {device}.")
+    run_dl_detector = True
+except FileNotFoundError:
+    print(f"Error: DL Model file not found at {MODEL_SAVE_PATH}. Cannot run DL detector.")
+except Exception as e:
+    print(f"Error loading PyTorch DL model: {e}")
+    print("Ensure the model architecture (8 hidden neurons) matches the saved file.")
+
+# -------------------
+# BER Calculation
+# -------------------
+BER_ML_gpu = []
+BER_DL_loaded = []
+Pe_theoretical = []
+
+# --- Pre-calculate Bit Error Lookup Table (LUT) ---
+# Esto acelera el cálculo de BER enormemente
+ber_lut_np = np.zeros(n_symbols_total, dtype=np.int32)
+for i in range(n_symbols_total):
+    ber_lut_np[i] = biterr_calculation(idx_transmitido, i, total_bits_per_transmission)
+ber_lut = torch.tensor(ber_lut_np, device=device)
+print("Bit Error Lookup Table (BER LUT) created.")
+
+print("Starting vectorized BER simulation...")
+simulation_start_time = time.time()
+
+# --- CORRECCIÓN: 'snr_val' es el float de NumPy, 'snr_tensor' es el tensor de PyTorch ---
+for j, snr_val in enumerate(SNR_l): # snr_val es un float de NumPy
+    loop_start_time = time.time()
+    print(f"Simulating SNR = {SNR_dB[j]} dB...")
+    
+    # --- Generate all channels and noise for all iterations AT ONCE ---
+    # (n_iter, Nr, Nt)
+    H_batch = H_channel_torch_batch(n_iter, Nr, Nt, device) 
+    # (n_iter, Nr, 1)
+    n_batch_std1 = awgn_noise_torch_batch(n_iter, No, Nr, device) # Noise with variance 1
+    
+    # --- CORRECCIÓN: Crear tensores para GPU aquí ---
+    snr_tensor = torch.tensor(snr_val, device=device, dtype=torch.complex64)
+    sqrt_snr = torch.sqrt(snr_tensor)
+
+    # --- ML Detector Path ---
+    # 1. Calculate all received signals for ML
+    # Hx_batch shape: (n_iter, Nr, 1)
+    Hx_batch = torch.matmul(H_batch, x_col_batch.expand(n_iter, -1, -1)) 
+    r_batch_ml = sqrt_snr * Hx_batch + n_batch_std1
+    
+    # 2. Calculate all possible noise-free signals for ML detection
+    # H_batch shape: (n_iter, 1, Nr, Nt)
+    # C_reshaped_batch shape: (1, 16, Nt, 1)
+    # possible_rx_ml shape: (n_iter, 16, Nr, 1)
+    possible_rx_ml = sqrt_snr * torch.matmul(H_batch.unsqueeze(1), C_reshaped_batch)
+    
+    # 3. Calculate all distances (vectorized)
+    # r_batch_ml shape: (n_iter, 1, Nr, 1)
+    diff = r_batch_ml.unsqueeze(1) - possible_rx_ml
+    distances_ml_sq = torch.sum(torch.abs(diff)**2, dim=2).squeeze() # Shape: (n_iter, 16)
+    
+    # 4. Find all ML indices
+    indices_ml = torch.argmin(distances_ml_sq, dim=1) # Shape: (n_iter,)
+    
+    # 5. Calculate bit errors using LUT
+    be_ml_total = ber_lut[indices_ml].sum().item()
+    BER_ML_gpu.append(be_ml_total / (n_iter * total_bits_per_transmission))
+
+    # --- DL Detector Path ---
+    if run_dl_detector:
+        # 1. Calculate received signal for DL (different noise scaling)
+        noise_power_factor = 1 / torch.sqrt(snr_tensor)
+        n_batch_dl_scaled = n_batch_std1 * noise_power_factor
+        r_batch_dl = Hx_batch + n_batch_dl_scaled
+        
+        try:
+            # 2. Apply ZF equalization (vectorized)
+            Hinv_batch = torch.linalg.pinv(H_batch) # Shape: (n_iter, Nt, Nr)
+            r_zf_batch = torch.matmul(Hinv_batch, r_batch_dl) # Shape: (n_iter, Nt, 1)
+            
+            # 3. Prepare batch input for DL model
+            r_zf_flat = r_zf_batch.squeeze(2) # Shape: (n_iter, Nt)
+            # Input format: [real0, imag0, real1, imag1]
+            Xinput_batch = torch.stack((
+                r_zf_flat[:, 0].real, r_zf_flat[:, 0].imag,
+                r_zf_flat[:, 1].real, r_zf_flat[:, 1].imag
+            ), dim=1).to(torch.float32) # Shape: (n_iter, 4)
+            
+            # 4. Perform batch inference
+            # We can process in mini-batches if n_iter is too large for DL model memory
+            # Pero 1e6 * 4 floats (entrada) + 1e6 * 16 floats (salida) debería caber en Colab
+            with torch.no_grad():
+                output_dl_batch = detector_DNN_loaded(Xinput_batch) # Shape: (n_iter, 16)
+            
+            # 5. Find all DL indices
+            indices_dl = torch.argmax(output_dl_batch, dim=1) # Shape: (n_iter,)
+            
+            # 6. Calculate bit errors using LUT
+            be_dl_total = ber_lut[indices_dl].sum().item()
+            BER_DL_loaded.append(be_dl_total / (n_iter * total_bits_per_transmission))
+            
+        except torch.linalg.LinAlgError:
+            print(f"  LinAlgError at SNR={SNR_dB[j]} dB. Appending NaN for DL.")
+            BER_DL_loaded.append(np.nan)
+    else:
+        BER_DL_loaded.append(np.nan)
+
+    # --- Theoretical Pe calculation (copied from original notebook) ---
+    diversidad = 2
+    dist = 2.9
+    # --- CORRECCIÓN: Usar 'snr_val' (el float de NumPy) aquí ---
+    b = diversidad*snr_val/dist 
+    z = 1-np.sqrt((b/2)/(1+(b/2)))
+    ss = 0
+    for nn in range(Nr):
+       ss+= math.comb((Nr-1+nn),nn)*((1-z)**nn)
+    Pe_theoretical.append((z**Nr)*ss)
+
+    loop_end_time = time.time()
+    print(f"  SNR = {SNR_dB[j]} dB -> BER ML(GPU): {BER_ML_gpu[-1]:.4e}" + (f", BER DL: {BER_DL_loaded[-1]:.4e}" if run_dl_detector else "") + f" (Time: {loop_end_time - loop_start_time:.2f}s)")
+
+simulation_end_time = time.time()
+print(f"BER simulation finished. Total time: {simulation_end_time - simulation_start_time:.2f}s")
+
+# -------------------
+# Plotting Results
+# -------------------
+fig, ax = plt.subplots(nrows=1, ncols=1, figsize=(10, 7))
+ax.semilogy(SNR_dB, BER_ML_gpu, 's-r', label='ML (GPU Vectorized)')
+if run_dl_detector:
+    ax.semilogy(SNR_dB, BER_DL_loaded, 'o--b', label=f'DL Pre-Trained ({detector_DNN_loaded.layer1.out_features} hidden)')
+ax.semilogy(SNR_dB, Pe_theoretical, '--*k', label='Theoretical Approx. (from Rohili notebook)')
+
+ax.set_xlabel('SNR (dB)')
+ax.set_ylabel('Average Bit Error Rate (ABER)')
+ax.set_title(f'4-QAM MIMO (Nt=2, Nr=2) - Vectorized GPU ({n_iter} iterations)')
+ax.legend()
+ax.grid(True, which='both', linestyle='--')
+ax.set_ylim(bottom=1e-6) # Ajusta el límite inferior si es necesario
+ax.set_xlim(left=SNR_dB[0], right=SNR_dB[-1])
+plt.show()
